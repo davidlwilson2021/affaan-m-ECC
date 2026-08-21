@@ -344,7 +344,11 @@ const SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
  */
 function isDestructiveQuoteAware(raw, depth = 0) {
   if (depth > 4) return false;
-  for (const tokens of quoteAwareSegments(raw)) {
+  for (const segment of quoteAwareSegments(raw)) {
+    if (segment.length === 0) continue;
+    // A quoted command word survives this path as a plain token, so the
+    // wrapper prefix has to be normalized here too (`sudo "rm" -rf /`).
+    const tokens = stripCommandWrappers(segment);
     if (tokens.length === 0) continue;
     if (isDestructiveRm(tokens)) return true;
     if (isDestructiveGit(tokens)) return true;
@@ -373,6 +377,86 @@ function commandBasename(token) {
     .replace(/^.*[\\/]/, '')
     .replace(/\.exe$/i, '')
     .toLowerCase();
+}
+
+/**
+ * Command words that run ANOTHER command: the destructive check has to look
+ * past them, or the most dangerous spellings are the ones that slip through.
+ * Every token-based detector keys on `tokens[0]`, so `sudo rm -rf /` reads as
+ * an invocation of `sudo` and is allowed while the bare `rm -rf /` is denied.
+ *
+ * The value is the set of that wrapper's OWN options which consume the
+ * following token, so the value is not mistaken for the wrapped command word.
+ * Arity is per wrapper because the same letter differs between them: `sudo -p`
+ * takes a prompt string, while `command -p` is a boolean that must leave `rm`
+ * as the next token. Long `--flag=value` forms need no entry (single token),
+ * and so do attached short forms (`stdbuf -oL`) — the flag token is skipped
+ * either way.
+ *
+ * @type {Map<string, Set<string>>}
+ */
+const COMMAND_WRAPPERS = new Map([
+  [
+    'sudo',
+    new Set([
+      '-a', '-C', '-c', '-D', '-g', '-h', '-p', '-R', '-r', '-T', '-t', '-U', '-u',
+      '--auth-type', '--close-from', '--login-class', '--chdir', '--group',
+      '--host', '--prompt', '--chroot', '--role', '--command-timeout', '--type',
+      '--other-user', '--user',
+    ]),
+  ],
+  ['doas', new Set(['-a', '-C', '-u'])],
+  ['env', new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string'])],
+  ['command', new Set()],
+  ['nohup', new Set()],
+  ['setsid', new Set()],
+  ['stdbuf', new Set(['-i', '-o', '-e', '--input', '--output', '--error'])],
+  ['nice', new Set(['-n', '--adjustment'])],
+  [
+    'ionice',
+    new Set(['-c', '-n', '-p', '-P', '-u', '--class', '--classdata', '--pid', '--pgid', '--uid']),
+  ],
+]);
+
+/**
+ * Return `tokens` with any leading wrapper commands, their options, and
+ * `VAR=value` assignment prefixes removed, so the caller sees the command that
+ * actually runs.
+ *
+ * Options are only skipped once a wrapper has been seen, so this can never walk
+ * into an unwrapped command's own arguments, and an option's value is only
+ * consumed when the wrapper it belongs to declares that arity. Returns the
+ * input array when there is nothing to strip.
+ *
+ * @param {string[]} tokens
+ * @returns {string[]}
+ */
+function stripCommandWrappers(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return tokens;
+  let index = 0;
+  let valueFlags = null;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    const wrapperFlags = COMMAND_WRAPPERS.get(commandBasename(token));
+    if (wrapperFlags) {
+      valueFlags = wrapperFlags;
+      index += 1;
+      continue;
+    }
+    // `FOO=bar rm -rf /` and `env FOO=bar rm -rf /` both put assignments before
+    // the command word.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      index += 1;
+      continue;
+    }
+    if (valueFlags && token.startsWith('-')) {
+      if (valueFlags.has(token)) index += 1;
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return index === 0 ? tokens : tokens.slice(index);
 }
 
 /**
@@ -613,12 +697,12 @@ function isDestructiveFindExec(command) {
   }
 
   // Tokenize the whole command line
-  const tokens = tokenize(trimmed);
+  const tokens = stripCommandWrappers(tokenize(trimmed));
   if (!tokens || tokens.length === 0) {
     return false;
   }
 
-  // Must start with `find`
+  // Must start with `find` — after any wrapper prefix (`sudo find . -exec rm`).
   if (commandBasename(tokens[0]) !== 'find') {
     return false;
   }
@@ -643,7 +727,14 @@ function isDestructiveFindExec(command) {
     return false;
   }
 
-  const baseCmd = commandBasename(execTokens[0]);
+  // `find . -exec sudo rm {} \;` runs the same deletion as `-exec rm`, so the
+  // executed command needs the same wrapper normalization as a top-level one.
+  const execCommand = stripCommandWrappers(execTokens);
+  if (execCommand.length === 0) {
+    return false;
+  }
+
+  const baseCmd = commandBasename(execCommand[0]);
 
   // Directly destructive commands inside -exec
   if (baseCmd === 'rmdir' || baseCmd === 'unlink') {
@@ -657,7 +748,7 @@ function isDestructiveFindExec(command) {
 
   // `git reset --hard` inside -exec
   if (baseCmd === 'git') {
-    const sub = findGitSubcommand(execTokens);
+    const sub = findGitSubcommand(execCommand);
     if (sub && sub.command === 'reset' && sub.rest.includes('--hard')) {
       return true;
     }
@@ -702,7 +793,9 @@ function isDestructiveBash(command) {
     const stripped = stripQuotedStrings(segment);
     if (DESTRUCTIVE_SQL_DD.test(stripped)) return true;
     if (extra && extra.test(stripped)) return true;
-    const tokens = tokenize(segment);
+    // Look past sudo/doas/env/... so a privileged spelling is not the one that
+    // gets through (the gate matters MORE for those, not less).
+    const tokens = stripCommandWrappers(tokenize(segment));
     if (isDestructiveRm(tokens)) return true;
     if (isDestructiveGit(tokens)) return true;
   }
